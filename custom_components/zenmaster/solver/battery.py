@@ -38,13 +38,14 @@ class BatteryUnit:
         self.discharge = lp.column(hi=0.0, tags=("supply",), dest=lp.data(f"{key}_discharge", "kW", name=name))
         self.dc_in = lp.column(hi=0.0, dest=lp.data(f"{key}_solar_in", "kW", name=name))
         self.dc_out = lp.column(hi=0.0, tags=("supply",), dest=lp.data(f"{key}_solar_out", "kW", name=name))
+        self.grid_out = lp.column(hi=0.0, tags=("supply",), dest=lp.data(f"{key}_grid_out", "kW", name=name))
         self.soc = lp.column(lo=0.0, hi=1.0, dest=lp.data(f"{key}_soc", "0-1", name=name))
         self.rebuild = lp.row_delta(lambda t1, t2: self.soc[t1] - self.soc[t2] - self.gain * (ac_in * self.charge[t2] + DC_IN * self.dc_in[t2]) + self.gain * self.discharge[t2], const=0.0, label=("soc", key, lambda: 1 / self.cap if self.cap else 0.0, "EUR/kWh"))
         # its own panels either fill the pack or leave through its inverter, which also carries the discharge
         lp.row_quarter({self.dc_in: 1.0, self.dc_out: 1.0}, hi=lambda t: self.solar[t], label=("own_solar", key, 4.0, "EUR/kWh"))
         lp.row_quarter({self.discharge: 1.0, self.dc_out: 1.0}, hi=lambda t: self.out_max, label=("inverter", key, 4.0, "EUR/kWh"))
 
-    def prerun(self, h: int, meters: dict[str, np.ndarray], wear_mean: float, terminal: float) -> None:
+    def prerun(self, h: int, meters: dict[str, np.ndarray], wear_mean: float, terminal: float, appliances: list[Any] | None = None) -> None:
         x = self.device
         self.cap = x.kwh * (x.soc_max - x.soc_min) / 100 if x.state > DeviceState.OFFLINE and x.allow_control else 0.0
         if self.gain != (gain := 0.25 / self.cap if self.cap else 0.0):
@@ -53,17 +54,29 @@ class BatteryUnit:
         own = meters.get(getattr(x.entities.get("solar"), "entity_id", None) or "")
         self.solar[:] = own[:h] if own is not None and self.cap else 0.0
 
+        _LOGGER.debug("self.cap: %s", self.cap)
         # out of the plan: nothing flows and the SoC stays put
         if not self.cap:
             self.out_max = 0.0
-            for col in (self.charge, self.discharge, self.dc_in, self.dc_out):
+            for col in (self.charge, self.discharge, self.dc_in, self.dc_out, self.grid_out):
                 col.upper[0:h] = 0.0
             self.soc.lower[0:h] = self.soc.upper[0:h] = 0.0
             return
 
+        # subtract the planned power (kW) of all loads assigned to this battery
+        attached_kw = np.zeros(h, dtype=float)
+        for app in appliances or ():
+            if (
+                app.device_serial == x.device_id
+                and getattr(app, "data", None) is not None
+            ):
+                attached_kw += app.data.data[12 : 12 + h]
+        base_charge_max = abs(x.power_profile[True].power) / 1000.0
+
         # its own limits, the last flow slot pinned to 0 because it is not SoC-coupled
         self.out_max = abs(x.power_profile[False].power) / 1000.0
-        self.charge.upper[0:h] = abs(x.power_profile[True].power) / 1000.0
+        self.charge.upper[0:h] = np.maximum(0.0, base_charge_max - attached_kw)
+        self.grid_out.upper[0:h] = attached_kw
         self.discharge.upper[0:h] = self.out_max
         self.dc_in.upper[0:h] = self.dc_out.upper[0:h] = self.solar
         self.charge.upper[h - 1] = self.discharge.upper[h - 1] = self.dc_in.upper[h - 1] = 0.0
@@ -198,8 +211,9 @@ class DistributionEntry(SolverEntry):
         active = [x.wear for x in d.devices if x.kwh and x.state > DeviceState.OFFLINE]  # only the packs in the plan: an offline one or one without a pack would pull the mean down
         wear_mean = sum(active) / len(active) if active else 0.0
         terminal = float(np.mean(lp.price_sell.data[12 + h : 12 + h + 16]))
+        appliances = lp.globals.get("appliances", [])
         for u in self._units:
-            u.prerun(h, meters, wear_mean, terminal)
+            u.prerun(h, meters, wear_mean, terminal, appliances)
 
     async def _set_optimize(self, _entity: HaSwitch, on: bool) -> None:
         # master switch: ON -> the mode select follows the solver plan each solve; OFF -> back to off (manual/HA)
@@ -217,7 +231,7 @@ class DistributionEntry(SolverEntry):
         if getattr(self, "_bat_charge", None) is None or self._bat_charge.dest is None:
             return DistributionMode.OFF
         # the AC side, as the setpoints count it: a pack filling from its own panels leaves the house surplus to the plan
-        net = sum(u.charge.dest.data[12] - u.discharge.dest.data[12] for u in self._units)  # >0 charge, <0 discharge
+        net = sum(u.charge.dest.data[12] - u.discharge.dest.data[12] + u.grid_out.dest.data[12] for u in self._units)  # >0 charge, <0 discharge
         if net > EPS_KW:
             return DistributionMode.INDIVIDUAL if self.grid_buy.dest.data[12] > EPS_KW else DistributionMode.SMART_CHARGING
         if net < -EPS_KW:
@@ -345,10 +359,10 @@ class DistributionEntry(SolverEntry):
         self._due, d = False, self.distribution
         # the plan's order per direction over AC; the distribution takes it over while optimize is on, from the next P1 tick
         if self._units:
-            d.plan_rank = {True: self._rank(lp, lambda u: u.charge.dest.data), False: self._rank(lp, lambda u: u.discharge.dest.data + u.dc_out.dest.data)}
+            d.plan_rank = {True: self._rank(lp, lambda u: u.charge.dest.data + u.grid_out.dest.data)), False: self._rank(lp, lambda u: u.discharge.dest.data + u.dc_out.dest.data)}
             # every battery with storage its AC setpoint for this quarter, for the individual mode
             for u in self._units:
-                u.device.individual = int(1000 * (u.discharge.dest.data[12] + u.dc_out.dest.data[12] - u.charge.dest.data[12])) if u.cap else None
+                u.device.individual = int(1000 * (u.discharge.dest.data[12] + u.dc_out.dest.data[12] - u.charge.dest.data[12] - u.grid_out.dest.data[12])) if u.cap else None
                 if u.device.individual is not None:
                     u.device.entity_update("individual", u.device.individual)  # shown in HA, where it can also be set by hand
         if d.optimize:
