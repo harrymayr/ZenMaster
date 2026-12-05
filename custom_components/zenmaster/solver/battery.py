@@ -359,7 +359,7 @@ class DistributionEntry(SolverEntry):
         self._due, d = False, self.distribution
         # the plan's order per direction over AC; the distribution takes it over while optimize is on, from the next P1 tick
         if self._units:
-            d.plan_rank = {True: self._rank(lp, lambda u: u.charge.dest.data + u.grid_out.dest.data)), False: self._rank(lp, lambda u: u.discharge.dest.data + u.dc_out.dest.data)}
+            d.plan_rank = {True: self._rank(lp, lambda u: u.charge.dest.data + u.grid_out.dest.data), False: self._rank(lp, lambda u: u.discharge.dest.data + u.dc_out.dest.data)}
             # every battery with storage its AC setpoint for this quarter, for the individual mode
             for u in self._units:
                 u.device.individual = int(1000 * (u.discharge.dest.data[12] + u.dc_out.dest.data[12] - u.charge.dest.data[12] - u.grid_out.dest.data[12])) if u.cap else None
