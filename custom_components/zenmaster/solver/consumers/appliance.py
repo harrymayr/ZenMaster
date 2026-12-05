@@ -7,6 +7,8 @@ from datetime import datetime, timedelta, timezone
 import numpy as np
 from homeassistant.components.recorder import get_instance
 from homeassistant.components.recorder.statistics import statistics_during_period
+from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers import entity_registry as er
 
 from ..solver import Action, EntryStatus, LpSolver, SolverEntry
 from ...config import ConfigField
@@ -72,6 +74,7 @@ class Appliance(SolverEntry, ConsumerDevice):
         self.latest_start_time = ""
         self.armed = False
         self.armed_at = 0.0  # when the arming happened; without a fixed time it sets the deadline, so it must survive a restart
+        self.device_serial = ""
         self.declined = False  # the waiting program was stopped, skipped or never started: not armed again until the appliance leaves its waiting state
         self.phase = Phase.all
         self._profile = None  # learned per-slot kW cycle profile (None -> flat power_rating)
@@ -85,6 +88,26 @@ class Appliance(SolverEntry, ConsumerDevice):
         self._cycle_cost = 0.0  # that energy priced at the quarter it was used in
         self._direct_until = 0.0  # until when a start runs at once instead of waiting for its window
         self._start = False  # the plan wants it on in this quarter; entry_apply switches it
+
+    @property
+    def power_entity(self):
+        return self._power_entity
+
+    @power_entity.setter
+    def power_entity(self, value):
+        self._power_entity = value
+
+        if not value or not self.hass:
+            self.device_serial = ""
+            return
+
+        dev_reg = dr.async_get(self.hass)
+        entity_registry = er.async_get(self.hass)
+        entity_entry = entity_registry.async_get(self.power_entity)
+        device = dev_reg.async_get(entity_entry.device_id) if entity_entry else None
+
+        # store the device serial number, to check later, if the appliance is attached to a battery
+        self.device_serial = (device.serial_number or next(iter(device.identifiers))[1] if device else "")
 
     def entity_create(self) -> None:
         # the direct-start switch beside the settings; it ends on its own after _DIRECT_S
@@ -279,6 +302,9 @@ class Appliance(SolverEntry, ConsumerDevice):
         self._start = self.manage and self.armed and not self.busy and self.data.data[12] > 0 and (switch == "off" or self.switch_type in ("pause", "remote") or not self._switched)
         if self._start:
             self.status = EntryStatus.planned  # running only once power is actually measured, in on_power
+        appliances = lp.globals.setdefault("appliances", [])
+        if self not in appliances:
+            appliances.append(self)
 
     async def entry_apply(self, lp: LpSolver) -> None:
         # keep asking until the appliance actually draws, so a lost command is simply sent again
